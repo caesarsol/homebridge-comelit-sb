@@ -50,7 +50,7 @@ The plugin configuration allows you to add some special parameter in the `advanc
 
 - `update_rate_sec` - the timeout in seconds to pull for device status from the bridge. Default is to update every 5 seconds
 - `blind_closing_time` - seconds a blind takes to travel from top to bottom and back. Default is 35 seconds.
-- `blind_times` - travel times of single blinds, by name: `[{ "name": "Kitchen", "opening": 44, "closing": 40 }]`. Blinds not listed use `blind_closing_time`.
+- `blind_times` - travel times of single blinds, by name: `[{ "name": "Kitchen", "opening": 44, "closing": 40 }]`. Blinds not listed use `blind_closing_time`. Roller blinds do not move at constant speed (the roll changes diameter, the slats open or close at one end without the edge moving): `opening_curve` and `closing_curve` take measured points `[seconds, % of the way]`, from `[0, 0]` to the end stop at 100%, and the plugin follows a smooth monotone curve through them. Example, a blind whose slats take 4.3 s to open before the edge rises: `"opening_curve": [[0, 0], [4.3, 0], [17.2, 25], [27.4, 50], [36.1, 75], [42.6, 100]]`.
 - `avoid_duplicates` - If the flag is on, then the platform will try to not duplicate names for mapped devices. For example, if you have a light and a thermostat both named _kitchen_ one of them will get the name _kitchen (2)_.
   Useful when you are using Alexa plugin than doesn't allow name duplicates.
 - `hide_lights`: boolean - true to hide lights to HomeKit

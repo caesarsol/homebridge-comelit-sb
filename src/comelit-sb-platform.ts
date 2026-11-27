@@ -3,6 +3,7 @@ import { ComelitAccessory } from './accessories/comelit';
 import { Lightbulb } from './accessories/lightbulb';
 import { Thermostat } from './accessories/thermostat';
 import { Blind } from './accessories/blind';
+import { CurvePoint, TravelCurve } from './accessories/travel-curve';
 import { Outlet } from './accessories/outlet';
 import { PowerSupplier } from './accessories/power-supplier';
 
@@ -26,7 +27,13 @@ export interface HubConfig extends PlatformConfig {
   bridge_password?: string;
   advanced: {
     blind_closing_time?: number;
-    blind_times?: { name: string; opening?: number; closing?: number }[];
+    blind_times?: {
+      name: string;
+      opening?: number;
+      closing?: number;
+      opening_curve?: CurvePoint[];
+      closing_curve?: CurvePoint[];
+    }[];
     update_rate_sec?: number;
     avoid_duplicates?: boolean;
     invert_plugs_status?: boolean;
@@ -221,11 +228,13 @@ export class ComelitSbPlatform implements DynamicPlatformPlugin {
             t => t.name === deviceData.descrizione
           );
           const fallback = this.blindClosingTime || Blind.OPENING_CLOSING_TIME;
+          const curve = (points: CurvePoint[] | undefined, seconds: number | undefined) =>
+            points ? new TravelCurve(points) : TravelCurve.linear(seconds || fallback);
           this.mappedAccessories.set(
             id,
             new Blind(this, accessory, this.client, {
-              opening: times?.opening || fallback,
-              closing: times?.closing || fallback,
+              opening: curve(times?.opening_curve, times?.opening),
+              closing: curve(times?.closing_curve, times?.closing),
             })
           );
         }

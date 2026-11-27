@@ -64,7 +64,17 @@
               "properties": {
                 "name": { "title": "Blind name, as in the bridge", "type": "string" },
                 "opening": { "title": "Seconds from closed to open", "type": "number" },
-                "closing": { "title": "Seconds from open to closed", "type": "number" }
+                "closing": { "title": "Seconds from open to closed", "type": "number" },
+                "opening_curve": {
+                  "title": "Opening curve: [seconds, % of the way] points, from [0, 0] to 100%",
+                  "type": "array",
+                  "items": { "type": "array", "items": { "type": "number" } }
+                },
+                "closing_curve": {
+                  "title": "Closing curve: [seconds, % of the way] points, from [0, 0] to 100%",
+                  "type": "array",
+                  "items": { "type": "array", "items": { "type": "number" } }
+                }
               }
             }
           },

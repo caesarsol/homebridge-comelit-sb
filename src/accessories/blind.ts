@@ -7,6 +7,7 @@ import {
   Service,
 } from 'homebridge';
 import { ComelitSbPlatform } from '../comelit-sb-platform';
+import { TravelCurve } from './travel-curve';
 import Timeout = NodeJS.Timeout;
 
 /*
@@ -22,12 +23,12 @@ type Direction = 1 | -1; // 1 opens (up), -1 closes (down)
 interface Motion {
   direction: Direction;
   startedAt: number;
-  startPosition: number;
+  startTime: number; // seconds along the direction's travel curve when the motion started
 }
 
-export interface BlindTravelTimes {
-  opening: number; // seconds from closed to open
-  closing: number; // seconds from open to closed
+export interface BlindTravelCurves {
+  opening: TravelCurve; // from closed to open
+  closing: TravelCurve; // from open to closed
 }
 
 const sleep = (ms: number) => new Promise(resolve => setTimeout(resolve, ms));
@@ -49,7 +50,7 @@ export class Blind extends ComelitAccessory<BlindDeviceData> {
   static readonly COMMAND_EFFECT_MS = 10000;
 
   private coveringService: Service;
-  private readonly times: BlindTravelTimes;
+  private readonly curves: BlindTravelCurves;
   private motion: Motion | null = null;
   private lastCommand: { direction: Direction; at: number } | null = null;
   private stopTimer: Timeout | null = null;
@@ -58,12 +59,12 @@ export class Blind extends ComelitAccessory<BlindDeviceData> {
     platform: ComelitSbPlatform,
     accessory: PlatformAccessory,
     client: ComelitSbClient,
-    times: BlindTravelTimes
+    curves: BlindTravelCurves
   ) {
     super(platform, accessory, client);
-    this.times = times;
+    this.curves = curves;
     this.log.info(
-      `Blind ${this.device.id} opens in ${times.opening} s, closes in ${times.closing} s`
+      `Blind ${this.device.id} opens in ${curves.opening.total} s, closes in ${curves.closing.total} s`
     );
   }
 
@@ -136,9 +137,9 @@ export class Blind extends ComelitAccessory<BlindDeviceData> {
     }
     // 0% and 100% run to the end stop, which also cancels any drift of the estimate
     if (target !== Blind.OPEN && target !== Blind.CLOSED) {
-      const delay =
-        Math.max(0, this.motion.startedAt - Date.now()) +
-        (Math.abs(target - this.currentPosition()) / 100) * this.travelMs(direction);
+      const curve = this.curveOf(direction);
+      const remaining = curve.timeTo(this.progressOf(target, direction)) - this.curveTime();
+      const delay = Math.max(0, this.motion.startedAt - Date.now()) + Math.max(0, remaining) * 1000;
       this.stopTimer = setTimeout(() => {
         this.stopTimer = null;
         this.stopAt(target, direction).catch(e =>
@@ -166,7 +167,10 @@ export class Blind extends ComelitAccessory<BlindDeviceData> {
   }
 
   private startMotion(direction: Direction, startedAt: number) {
-    this.motion = { direction, startedAt, startPosition: this.currentPosition() };
+    const startTime = this.curveOf(direction).timeTo(
+      this.progressOf(this.currentPosition(), direction)
+    );
+    this.motion = { direction, startedAt, startTime };
     this.coveringService
       .getCharacteristic(this.platform.Characteristic.PositionState)
       .updateValue(direction === 1 ? Blind.INCREASING : Blind.DECREASING);
@@ -194,11 +198,15 @@ export class Blind extends ComelitAccessory<BlindDeviceData> {
     if (!this.motion) {
       return this.savedPosition();
     }
-    const { direction, startedAt, startPosition } = this.motion;
-    const moved = (Math.max(0, Date.now() - startedAt) / this.travelMs(direction)) * 100;
-    return Math.round(
-      Math.min(Blind.OPEN, Math.max(Blind.CLOSED, startPosition + direction * moved))
-    );
+    const { direction } = this.motion;
+    const progress = this.curveOf(direction).at(this.curveTime());
+    return Math.round(direction === 1 ? progress : Blind.OPEN - progress);
+  }
+
+  /** Seconds along the current motion's travel curve. */
+  private curveTime(): number {
+    const { startedAt, startTime } = this.motion;
+    return startTime + Math.max(0, Date.now() - startedAt) / 1000;
   }
 
   private savedPosition(): number {
@@ -206,8 +214,13 @@ export class Blind extends ComelitAccessory<BlindDeviceData> {
     return typeof position === 'number' ? position : Blind.OPEN;
   }
 
-  private travelMs(direction: Direction) {
-    return (direction === 1 ? this.times.opening : this.times.closing) * 1000;
+  private curveOf(direction: Direction): TravelCurve {
+    return direction === 1 ? this.curves.opening : this.curves.closing;
+  }
+
+  /** Share of the way done in `direction` at `position`: opening from 0%, closing from 100%. */
+  private progressOf(position: number, direction: Direction): number {
+    return direction === 1 ? position : Blind.OPEN - position;
   }
 
   private statusOf(direction: Direction) {
