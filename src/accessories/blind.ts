@@ -53,7 +53,6 @@ export class Blind extends ComelitAccessory<BlindDeviceData> {
   private motion: Motion | null = null;
   private lastCommand: { direction: Direction; at: number } | null = null;
   private stopTimer: Timeout | null = null;
-  private progressTimer: Timeout | null = null;
 
   constructor(
     platform: ComelitSbPlatform,
@@ -128,17 +127,13 @@ export class Blind extends ComelitAccessory<BlindDeviceData> {
     const direction: Direction = target > position ? 1 : -1;
     if (this.motion && this.motion.direction !== direction) {
       await this.send(direction); // opposite to the travel: stops the shutter
-      this.endMotion();
+      this.endMotion(undefined, true); // HomeKit keeps showing the requested target
       await sleep(Blind.REVERSE_PAUSE_MS);
     }
     if (!this.motion) {
       await this.send(direction);
       this.startMotion(direction, Date.now() + Blind.COMMAND_LATENCY_MS);
     }
-    // Stopping before a reversal reset the target to the stop position: restore the requested one
-    this.coveringService
-      .getCharacteristic(this.platform.Characteristic.TargetPosition)
-      .updateValue(target);
     // 0% and 100% run to the end stop, which also cancels any drift of the estimate
     if (target !== Blind.OPEN && target !== Blind.CLOSED) {
       const delay =
@@ -175,24 +170,19 @@ export class Blind extends ComelitAccessory<BlindDeviceData> {
     this.coveringService
       .getCharacteristic(this.platform.Characteristic.PositionState)
       .updateValue(direction === 1 ? Blind.INCREASING : Blind.DECREASING);
-    // Live position in HomeKit while the blind moves
-    this.progressTimer = setInterval(() => {
-      this.coveringService
-        .getCharacteristic(this.platform.Characteristic.CurrentPosition)
-        .updateValue(this.currentPosition());
-    }, 1000);
   }
 
-  private endMotion(position?: number) {
+  private endMotion(position?: number, silent = false) {
     if (!this.motion) {
       return;
     }
     const final = position ?? this.currentPosition();
     this.motion = null;
-    clearInterval(this.progressTimer);
-    this.progressTimer = null;
     this.accessory.context.position = final;
     this.platform.saveAccessory(this.accessory);
+    if (silent) {
+      return;
+    }
     const { Characteristic } = this.platform;
     this.coveringService.getCharacteristic(Characteristic.CurrentPosition).updateValue(final);
     this.coveringService.getCharacteristic(Characteristic.TargetPosition).updateValue(final);
