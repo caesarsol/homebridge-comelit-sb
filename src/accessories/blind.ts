@@ -42,8 +42,8 @@ export class Blind extends ComelitAccessory<BlindDeviceData> {
   static readonly CLOSED = 0;
 
   static readonly OPENING_CLOSING_TIME = 35;
-  // Measured: the motor starts or stops about 0.7 s after the command
-  static readonly COMMAND_LATENCY_MS = 700;
+  // The motor reacts 0-0.5 s after a command, depending on the bus cycle: the middle of that
+  static readonly COMMAND_LATENCY_MS = 300;
   // Pause between stopping a shutter and starting it the other way
   static readonly REVERSE_PAUSE_MS = 1000;
   // A status change within this time from a command is that command's effect
