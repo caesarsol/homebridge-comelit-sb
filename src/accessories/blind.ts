@@ -127,8 +127,10 @@ export class Blind extends ComelitAccessory<BlindDeviceData> {
     }
     const direction: Direction = target > position ? 1 : -1;
     if (this.motion && this.motion.direction !== direction) {
-      await this.send(direction); // opposite to the travel: stops the shutter
-      this.endMotion(undefined, true); // HomeKit keeps showing the requested target
+      // Opposite to the travel: stops the shutter, which still runs for the command's latency
+      const stoppedAt = Date.now() + Blind.COMMAND_LATENCY_MS;
+      await this.send(direction);
+      this.endMotion(this.currentPosition(stoppedAt), true); // HomeKit keeps the requested target
       await sleep(Blind.REVERSE_PAUSE_MS);
     }
     if (!this.motion) {
@@ -139,7 +141,11 @@ export class Blind extends ComelitAccessory<BlindDeviceData> {
     if (target !== Blind.OPEN && target !== Blind.CLOSED) {
       const curve = this.curveOf(direction);
       const remaining = curve.timeTo(this.progressOf(target, direction)) - this.curveTime();
-      const delay = Math.max(0, this.motion.startedAt - Date.now()) + Math.max(0, remaining) * 1000;
+      // The stop acts after the command's latency too: send it that much earlier
+      const delay = Math.max(
+        0,
+        this.motion.startedAt - Date.now() + remaining * 1000 - Blind.COMMAND_LATENCY_MS
+      );
       this.stopTimer = setTimeout(() => {
         this.stopTimer = null;
         this.stopAt(target, direction).catch(e =>
@@ -194,19 +200,20 @@ export class Blind extends ComelitAccessory<BlindDeviceData> {
     this.log.info(`Blind ${this.device.id} stopped at ${final}%`);
   }
 
-  private currentPosition(): number {
+  private currentPosition(at = Date.now()): number {
     if (!this.motion) {
       return this.savedPosition();
     }
     const { direction } = this.motion;
-    const progress = this.curveOf(direction).at(this.curveTime());
+    const progress = this.curveOf(direction).at(this.curveTime(at));
     return Math.round(direction === 1 ? progress : Blind.OPEN - progress);
   }
 
   /** Seconds along the current motion's travel curve. */
-  private curveTime(): number {
+  /** Seconds along the current motion's travel curve, at time `at`. */
+  private curveTime(at = Date.now()): number {
     const { startedAt, startTime } = this.motion;
-    return startTime + Math.max(0, Date.now() - startedAt) / 1000;
+    return startTime + Math.max(0, at - startedAt) / 1000;
   }
 
   private savedPosition(): number {
