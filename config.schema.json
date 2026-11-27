@@ -47,18 +47,26 @@
             "minimum": 1,
             "maximum": 30
           },
-          "stop_blinds": {
-            "title": "Send stop signal to blinds after complete roll up/down",
-            "type": "boolean",
-            "default": false
-          },
           "blind_closing_time": {
-            "title": "Time spent by the blind to get fully closed from open position (default 35 seconds)",
+            "title": "Travel time of the blinds, top to bottom and back (default 35 seconds)",
             "type": "integer",
             "required": false,
-            "minimum": 20,
+            "minimum": 5,
             "maximum": 200,
             "default": 35
+          },
+          "blind_times": {
+            "title": "Travel times of single blinds",
+            "type": "array",
+            "required": false,
+            "items": {
+              "type": "object",
+              "properties": {
+                "name": { "title": "Blind name, as in the bridge", "type": "string" },
+                "opening": { "title": "Seconds from closed to open", "type": "number" },
+                "closing": { "title": "Seconds from open to closed", "type": "number" }
+              }
+            }
           },
           "avoid_duplicates": {
             "title": "Avoid mapping different devices with the same name",
@@ -119,8 +127,8 @@
       "items": [
         "advanced.update_rate_sec",
         "advanced.avoid_duplicates",
-        "advanced.stop_blinds",
         "advanced.blind_closing_time",
+        "advanced.blind_times",
         "invert_plugs_status",
         "hide_lights",
         "hide_blinds",

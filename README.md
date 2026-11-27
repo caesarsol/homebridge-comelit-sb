@@ -49,8 +49,8 @@ VEDO alarm supported has been moved to a separate plugin: https://github.com/mad
 The plugin configuration allows you to add some special parameter in the `advanced` section.
 
 - `update_rate_sec` - the timeout in seconds to pull for device status from the bridge. Default is to update every 5 seconds
-- `stop_blinds` - This flag tells to the plugin if it should send the stop signal after the shutter is completely rolled up or down. Some installations need it.
-- `blind_closing_time` - If the `stop_blinds` flag is set to true, this will represent the number of seconds the plugin will send the stop signal to a blind/shutter. Default is 35 seconds.
+- `blind_closing_time` - seconds a blind takes to travel from top to bottom and back. Default is 35 seconds.
+- `blind_times` - travel times of single blinds, by name: `[{ "name": "Kitchen", "opening": 44, "closing": 40 }]`. Blinds not listed use `blind_closing_time`.
 - `avoid_duplicates` - If the flag is on, then the platform will try to not duplicate names for mapped devices. For example, if you have a light and a thermostat both named _kitchen_ one of them will get the name _kitchen (2)_.
   Useful when you are using Alexa plugin than doesn't allow name duplicates.
 - `hide_lights`: boolean - true to hide lights to HomeKit
@@ -61,6 +61,8 @@ The plugin configuration allows you to add some special parameter in the `advanc
 - `hide_outlets`: boolean - true to hide outlets to HomeKit
 - `invert_plugs_status`: boolean to use outlets in N/O mode (instead of N/C)
 
+Comelit blinds report only whether they move, never their position: the plugin estimates it from the travel times, and keeps it across restarts. Any percentage can be set from HomeKit: the plugin starts the blind and stops it on time (on the bus the opposite command stops a moving blind). 0% and 100% run to the end stop, which realigns the estimate. Measure the travel times with a stopwatch: the bridge reports a blind as moving for the time programmed in its actuator, often longer than the real travel.
+
 Example of advanced config:
 
 ```json
@@ -70,8 +72,7 @@ Example of advanced config:
   "bridge_port": 80,
   "advanced": {
     "update_rate_sec": 2,
-    "stop_blinds": true,
-    "blind_closing_time": 40,
+    "blind_times": [{ "name": "Kitchen", "opening": 44, "closing": 40 }],
     "avoid_duplicates": true,
     "hide_dehumidifiers": true
   }

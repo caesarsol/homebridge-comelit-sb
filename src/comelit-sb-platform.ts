@@ -25,8 +25,8 @@ export interface HubConfig extends PlatformConfig {
   bridge_username?: string;
   bridge_password?: string;
   advanced: {
-    stop_blinds: boolean;
     blind_closing_time?: number;
+    blind_times?: { name: string; opening?: number; closing?: number }[];
     update_rate_sec?: number;
     avoid_duplicates?: boolean;
     invert_plugs_status?: boolean;
@@ -41,7 +41,6 @@ export interface HubConfig extends PlatformConfig {
 
 const DEFAULT_UPDATE_TIMEOUT_SEC = 5;
 const EMPTY_ADVANCED_CONF = {
-  stop_blinds: false,
   update_rate_sec: null,
   blind_closing_time: null,
   avoid_duplicates: false,
@@ -74,6 +73,8 @@ export class ComelitSbPlatform implements DynamicPlatformPlugin {
   private keepAliveTimer: Timeout;
 
   private updateRateSec: number;
+
+  private homeIndex: HomeIndex;
 
   private blindClosingTime: number;
 
@@ -216,15 +217,16 @@ export class ComelitSbPlatform implements DynamicPlatformPlugin {
         if (deviceData) {
           this.log.info(`Blind ID: ${id}, ${deviceData.descrizione}`);
           const accessory = this.createHapAccessory(deviceData, Categories.WINDOW_COVERING);
+          const times = (this.config.advanced?.blind_times || []).find(
+            t => t.name === deviceData.descrizione
+          );
+          const fallback = this.blindClosingTime || Blind.OPENING_CLOSING_TIME;
           this.mappedAccessories.set(
             id,
-            new Blind(
-              this,
-              accessory,
-              this.client,
-              this.config.advanced.stop_blinds,
-              this.blindClosingTime
-            )
+            new Blind(this, accessory, this.client, {
+              opening: times?.opening || fallback,
+              closing: times?.closing || fallback,
+            })
           );
         }
       });
@@ -288,6 +290,16 @@ export class ComelitSbPlatform implements DynamicPlatformPlugin {
     return accessory;
   }
 
+  /** Reads the shutters from the bridge now; returns this one's status (0 stopped, 1 up, 2 down). */
+  async blindStatus(id: string): Promise<number> {
+    await this.client.updateHomeStatus(this.homeIndex);
+    return parseInt(this.homeIndex.blindsIndex.get(id).status);
+  }
+
+  saveAccessory(accessory: PlatformAccessory) {
+    this.api.updatePlatformAccessories([accessory]);
+  }
+
   updateAccessory(id: string, data: DeviceData) {
     try {
       const accessory = this.mappedAccessories.get(id);
@@ -300,6 +312,7 @@ export class ComelitSbPlatform implements DynamicPlatformPlugin {
   }
 
   async startPolling(homeIndex: HomeIndex) {
+    this.homeIndex = homeIndex;
     this.keepAliveTimer = setTimeout(async () => {
       try {
         if (this.client) {

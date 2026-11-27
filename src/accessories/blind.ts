@@ -2,12 +2,35 @@ import { ComelitAccessory } from './comelit';
 import { BlindDeviceData, ComelitSbClient, ObjectStatus } from 'comelit-client';
 import {
   CharacteristicEventTypes,
+  CharacteristicSetCallback,
   PlatformAccessory,
   Service,
-  CharacteristicSetCallback,
 } from 'homebridge';
 import { ComelitSbPlatform } from '../comelit-sb-platform';
 import Timeout = NodeJS.Timeout;
+
+/*
+ * Comelit shutters report only their motion (up, down, stopped), never their position, and the
+ * actuator powers the motor for a fixed time whatever the position. So the position is estimated
+ * from the travel times, and kept in the accessory context across restarts. On the bus, a command
+ * in the direction of travel is ignored and the opposite one stops the shutter: a stop is sent
+ * only after the bridge confirms the shutter is moving, or it would start it the other way.
+ */
+
+type Direction = 1 | -1; // 1 opens (up), -1 closes (down)
+
+interface Motion {
+  direction: Direction;
+  startedAt: number;
+  startPosition: number;
+}
+
+export interface BlindTravelTimes {
+  opening: number; // seconds from closed to open
+  closing: number; // seconds from open to closed
+}
+
+const sleep = (ms: number) => new Promise(resolve => setTimeout(resolve, ms));
 
 export class Blind extends ComelitAccessory<BlindDeviceData> {
   static readonly DECREASING = 0;
@@ -17,116 +40,194 @@ export class Blind extends ComelitAccessory<BlindDeviceData> {
   static readonly OPEN = 100;
   static readonly CLOSED = 0;
 
-  static readonly OPENING_CLOSING_TIME = 35; // 35 seconds to open approx. We should have this in the config
+  static readonly OPENING_CLOSING_TIME = 35;
+  // Measured: the motor starts or stops about 0.7 s after the command
+  static readonly COMMAND_LATENCY_MS = 700;
+  // Pause between stopping a shutter and starting it the other way
+  static readonly REVERSE_PAUSE_MS = 1000;
+  // A status change within this time from a command is that command's effect
+  static readonly COMMAND_EFFECT_MS = 10000;
 
   private coveringService: Service;
-  private timeout: Timeout;
-  private readonly closingTime: number;
-  private readonly sendStop: boolean;
-  private positionState: number;
+  private readonly times: BlindTravelTimes;
+  private motion: Motion | null = null;
+  private lastCommand: { direction: Direction; at: number } | null = null;
+  private stopTimer: Timeout | null = null;
+  private progressTimer: Timeout | null = null;
 
   constructor(
     platform: ComelitSbPlatform,
     accessory: PlatformAccessory,
     client: ComelitSbClient,
-    sendStop: boolean,
-    closingTime?: number
+    times: BlindTravelTimes
   ) {
     super(platform, accessory, client);
-    this.sendStop = sendStop;
-    this.closingTime = (closingTime || Blind.OPENING_CLOSING_TIME) * 1000;
-    this.log.info(`Blind ${this.device.id} has closing time of ${this.closingTime}`);
+    this.times = times;
+    this.log.info(
+      `Blind ${this.device.id} opens in ${times.opening} s, closes in ${times.closing} s`
+    );
   }
 
   protected initServices(): Service[] {
     const accessoryInformation = this.initAccessoryInformation();
+    const { Characteristic } = this.platform;
 
     this.coveringService =
       this.accessory.getService(this.platform.Service.WindowCovering) ||
       this.accessory.addService(this.platform.Service.WindowCovering);
 
-    this.coveringService.setCharacteristic(
-      this.platform.Characteristic.PositionState,
-      Blind.STOPPED
-    );
-    this.coveringService.setCharacteristic(this.platform.Characteristic.TargetPosition, Blind.OPEN);
-    this.coveringService.setCharacteristic(
-      this.platform.Characteristic.CurrentPosition,
-      Blind.OPEN
-    );
-    this.positionState = Blind.STOPPED;
+    const position = this.savedPosition();
+    this.coveringService.setCharacteristic(Characteristic.PositionState, Blind.STOPPED);
+    this.coveringService.setCharacteristic(Characteristic.TargetPosition, position);
+    this.coveringService.setCharacteristic(Characteristic.CurrentPosition, position);
 
     this.coveringService
-      .getCharacteristic(this.platform.Characteristic.TargetPosition)
-      .on(
-        CharacteristicEventTypes.SET,
-        async (position: number, callback: CharacteristicSetCallback) => {
-          try {
-            if (this.timeout) {
-              await this.resetTimeout();
-              callback();
-              return;
-            }
-
-            const currentPosition = this.coveringService.getCharacteristic(
-              this.platform.Characteristic.CurrentPosition
-            ).value as number;
-            const status = position < currentPosition ? ObjectStatus.OFF : ObjectStatus.ON;
-            await this.client.toggleDeviceStatus(this.id, status, 'shutter');
-            this.timeout = setTimeout(async () => {
-              if (this.sendStop) {
-                await this.resetTimeout();
-              } else {
-                this.timeout = null;
-              }
-            }, this.closingTime);
-            callback();
-          } catch (e) {
-            this.log.error(e.message);
-            callback(e);
-          }
-        }
-      );
+      .getCharacteristic(Characteristic.TargetPosition)
+      .on(CharacteristicEventTypes.SET, (target: number, callback: CharacteristicSetCallback) => {
+        callback();
+        this.moveTo(target).catch(e => this.log.error(`Blind ${this.device.id}: ${e.message}`));
+      });
 
     return [accessoryInformation, this.coveringService];
   }
 
-  private async resetTimeout() {
-    // A timeout was set, this means that we are already opening or closing the blind
-    // Stop the blind and calculate a rough position
-    this.log.info(`Stopping blind`);
-    clearTimeout(this.timeout);
-    this.timeout = null;
-    await this.client.toggleDeviceStatus(
-      this.id,
-      this.positionState === Blind.DECREASING ? ObjectStatus.ON : ObjectStatus.OFF,
-      'shutter'
-    ); // stop the blind
-  }
-
   public update(data: BlindDeviceData) {
     const status = parseInt(data.status);
-    switch (status) {
-      case ObjectStatus.ON:
-        this.positionState = Blind.INCREASING;
-        break;
-      case ObjectStatus.OFF: {
+    const direction: Direction | null =
+      status === ObjectStatus.ON ? 1 : status === ObjectStatus.IDLE ? -1 : null;
+    if (direction === null) {
+      this.endMotion();
+    } else if (!this.motion || this.motion.direction !== direction) {
+      this.endMotion();
+      const command = this.lastCommand;
+      const ours =
+        command &&
+        command.direction === direction &&
+        Date.now() - command.at < Blind.COMMAND_EFFECT_MS;
+      this.startMotion(direction, ours ? command.at + Blind.COMMAND_LATENCY_MS : Date.now());
+      if (!ours) {
+        // Moved by a wall button or a scenario: it runs to the end stop
+        this.clearStopTimer();
         this.coveringService
           .getCharacteristic(this.platform.Characteristic.TargetPosition)
-          .updateValue(this.positionState === Blind.INCREASING ? Blind.OPEN : Blind.CLOSED);
-        this.coveringService
-          .getCharacteristic(this.platform.Characteristic.CurrentPosition)
-          .updateValue(this.positionState === Blind.INCREASING ? Blind.OPEN : Blind.CLOSED);
-        this.positionState = Blind.STOPPED;
-        break;
+          .updateValue(direction === 1 ? Blind.OPEN : Blind.CLOSED);
       }
-      case ObjectStatus.IDLE:
-        this.positionState = Blind.DECREASING;
-        break;
     }
-    this.log.info(`Blind update: status ${status}, state ${this.positionState}`);
+    this.log.debug(`Blind ${this.device.id} status ${status}, at ${this.currentPosition()}%`);
+  }
+
+  private async moveTo(target: number) {
+    this.clearStopTimer();
+    const position = this.currentPosition();
+    if (target === position) {
+      if (this.motion) {
+        await this.stopAt(position, this.motion.direction);
+      }
+      return;
+    }
+    const direction: Direction = target > position ? 1 : -1;
+    if (this.motion && this.motion.direction !== direction) {
+      await this.send(direction); // opposite to the travel: stops the shutter
+      this.endMotion();
+      await sleep(Blind.REVERSE_PAUSE_MS);
+    }
+    if (!this.motion) {
+      await this.send(direction);
+      this.startMotion(direction, Date.now() + Blind.COMMAND_LATENCY_MS);
+    }
+    // Stopping before a reversal reset the target to the stop position: restore the requested one
+    this.coveringService
+      .getCharacteristic(this.platform.Characteristic.TargetPosition)
+      .updateValue(target);
+    // 0% and 100% run to the end stop, which also cancels any drift of the estimate
+    if (target !== Blind.OPEN && target !== Blind.CLOSED) {
+      const delay =
+        Math.max(0, this.motion.startedAt - Date.now()) +
+        (Math.abs(target - this.currentPosition()) / 100) * this.travelMs(direction);
+      this.stopTimer = setTimeout(() => {
+        this.stopTimer = null;
+        this.stopAt(target, direction).catch(e =>
+          this.log.error(`Blind ${this.device.id}: ${e.message}`)
+        );
+      }, delay);
+    }
+  }
+
+  private async stopAt(target: number, direction: Direction) {
+    const moving = (await this.platform.blindStatus(this.device.id)) === this.statusOf(direction);
+    if (moving) {
+      await this.send(direction === 1 ? -1 : 1);
+      this.endMotion(target);
+    }
+  }
+
+  private async send(direction: Direction) {
+    this.lastCommand = { direction, at: Date.now() };
+    await this.client.toggleDeviceStatus(
+      this.id,
+      direction === 1 ? ObjectStatus.ON : ObjectStatus.OFF,
+      'shutter'
+    );
+  }
+
+  private startMotion(direction: Direction, startedAt: number) {
+    this.motion = { direction, startedAt, startPosition: this.currentPosition() };
     this.coveringService
       .getCharacteristic(this.platform.Characteristic.PositionState)
-      .updateValue(this.positionState);
+      .updateValue(direction === 1 ? Blind.INCREASING : Blind.DECREASING);
+    // Live position in HomeKit while the blind moves
+    this.progressTimer = setInterval(() => {
+      this.coveringService
+        .getCharacteristic(this.platform.Characteristic.CurrentPosition)
+        .updateValue(this.currentPosition());
+    }, 1000);
+  }
+
+  private endMotion(position?: number) {
+    if (!this.motion) {
+      return;
+    }
+    const final = position ?? this.currentPosition();
+    this.motion = null;
+    clearInterval(this.progressTimer);
+    this.progressTimer = null;
+    this.accessory.context.position = final;
+    this.platform.saveAccessory(this.accessory);
+    const { Characteristic } = this.platform;
+    this.coveringService.getCharacteristic(Characteristic.CurrentPosition).updateValue(final);
+    this.coveringService.getCharacteristic(Characteristic.TargetPosition).updateValue(final);
+    this.coveringService.getCharacteristic(Characteristic.PositionState).updateValue(Blind.STOPPED);
+    this.log.info(`Blind ${this.device.id} stopped at ${final}%`);
+  }
+
+  private currentPosition(): number {
+    if (!this.motion) {
+      return this.savedPosition();
+    }
+    const { direction, startedAt, startPosition } = this.motion;
+    const moved = (Math.max(0, Date.now() - startedAt) / this.travelMs(direction)) * 100;
+    return Math.round(
+      Math.min(Blind.OPEN, Math.max(Blind.CLOSED, startPosition + direction * moved))
+    );
+  }
+
+  private savedPosition(): number {
+    const position = this.accessory.context.position;
+    return typeof position === 'number' ? position : Blind.OPEN;
+  }
+
+  private travelMs(direction: Direction) {
+    return (direction === 1 ? this.times.opening : this.times.closing) * 1000;
+  }
+
+  private statusOf(direction: Direction) {
+    return direction === 1 ? ObjectStatus.ON : ObjectStatus.IDLE;
+  }
+
+  private clearStopTimer() {
+    if (this.stopTimer) {
+      clearTimeout(this.stopTimer);
+      this.stopTimer = null;
+    }
   }
 }
